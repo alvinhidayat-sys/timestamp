@@ -77,6 +77,22 @@ button:focus-visible,input:focus-visible,select:focus-visible,#drop:focus-visibl
   </div>
 </div>
 
+<div class="card">
+  <label class="t">Keterangan di foto (terisi otomatis dari pin, bisa diedit)</label>
+  <div class="row">
+    <div><input id="fJalan" placeholder="Jalan"></div>
+    <div><input id="fKec" placeholder="Kecamatan"></div>
+    <div><input id="fKab" placeholder="Kabupaten / Kota"></div>
+    <div><input id="fProv" placeholder="Provinsi"></div>
+  </div>
+  <div class="row" style="margin-top:10px">
+    <div><input id="fAlt" type="number" step="0.1" placeholder="Altitude (m)"></div>
+    <div><input id="fSpd" type="number" step="0.1" value="0.0" placeholder="Speed (km/h)"></div>
+    <div><input id="fIdx" type="number" min="0" value="1" placeholder="Index number awal"></div>
+  </div>
+  <label style="display:block;margin-top:10px"><input id="fCoord" type="checkbox" style="width:auto"> Tampilkan koordinat di foto</label>
+</div>
+
 <div id="msg" role="alert"></div>
 <button class="b" id="go" type="button">Buat Time Stamp</button>
 </main>
@@ -168,12 +184,29 @@ function setPin(lat,lng,fly){
   if(fly)map.setView([lat,lng],Math.max(map.getZoom(),16));
   $('#coord').textContent=`Lat ${lat.toFixed(6)}, Long ${lng.toFixed(6)}`;
 }
+async function autofill(){
+  const {lat,lng}=loc;
+  try{
+    const r=await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=18&addressdetails=1&accept-language=id&lat=${lat}&lon=${lng}`);
+    const a=(await r.json()).address||{};
+    $('#fJalan').value=a.road||'Jalan Tanpa Nama';
+    $('#fKec').value=a.city_district||a.suburb||a.municipality||'';
+    $('#fKab').value=a.county||a.city||a.town||'';
+    $('#fProv').value=a.state||'';
+  }catch(e){}
+  try{
+    const r=await fetch(`https://api.open-meteo.com/v1/elevation?latitude=${lat}&longitude=${lng}`);
+    const j=await r.json();
+    if(j.elevation&&j.elevation.length)$('#fAlt').value=j.elevation[0].toFixed(1);
+  }catch(e){}
+}
 $('#pick').onclick=openMap;
 $('#use').onclick=()=>{
   if(!tmp){$('#coord').textContent='Klik peta dulu untuk menaruh pin.';return}
   loc={...tmp};
   $('#locInfo').textContent=`Lat ${loc.lat.toFixed(6)}, Long ${loc.lng.toFixed(6)}`;
   $('#mMap').classList.remove('on');
+  autofill();
 };
 $('#gps').onclick=()=>{
   if(!navigator.geolocation){$('#coord').textContent='Browser tidak mendukung geolokasi.';return}
@@ -206,20 +239,57 @@ async function loadBmp(file){
   try{return await createImageBitmap(file,{imageOrientation:'from-image'})}
   catch(e){return await createImageBitmap(file)}
 }
-async function stamp(file,l1,l2){
+const tileImg=(z,x,y)=>new Promise(r=>{const i=new Image();i.crossOrigin='anonymous';i.onload=()=>r(i);i.onerror=()=>r(null);i.src=`https://a.basemaps.cartocdn.com/rastertiles/voyager/${z}/${x}/${y}.png`});
+async function buildMini(lat,lng){
+  const z=17,n=2**z,lr=lat*Math.PI/180;
+  const x=(lng+180)/360*n,y=(1-Math.log(Math.tan(lr)+1/Math.cos(lr))/Math.PI)/2*n;
+  const tx=Math.floor(x),ty=Math.floor(y);
+  const big=document.createElement('canvas');big.width=big.height=768;
+  const bx=big.getContext('2d');bx.fillStyle='#e8e6e0';bx.fillRect(0,0,768,768);
+  let ok=0;const jobs=[];
+  for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++)
+    jobs.push(tileImg(z,tx+dx,ty+dy).then(im=>{if(im){bx.drawImage(im,(dx+1)*256,(dy+1)*256,256,256);ok++}}));
+  await Promise.all(jobs);
+  if(!ok)return null;
+  const cx=256+(x-tx)*256,cy=256+(y-ty)*256;
+  const c=document.createElement('canvas');c.width=c.height=512;
+  const k=c.getContext('2d');k.drawImage(big,cx-256,cy-256,512,512,0,0,512,512);
+  k.fillStyle='#d93025';k.beginPath();k.arc(256,208,26,Math.PI*0.8,Math.PI*2.2);k.lineTo(256,256);k.closePath();k.fill();
+  k.fillStyle='#fff';k.beginPath();k.arc(256,208,9,0,7);k.fill();
+  k.font='13px Arial';k.textAlign='right';k.fillStyle='rgba(255,255,255,.8)';k.fillRect(300,492,212,20);
+  k.fillStyle='#333';k.fillText('© OpenStreetMap © CARTO',508,507);
+  try{k.getImageData(0,0,1,1)}catch(e){return null}
+  return c;
+}
+function stampLines(i){
+  const v=id=>$(id).value.trim();
+  const L=[stampText()];
+  if($('#fCoord').checked)L.push(`Lat ${loc.lat.toFixed(6)}, Long ${loc.lng.toFixed(6)}`);
+  if(v('#fJalan'))L.push(v('#fJalan'));
+  if(v('#fKec'))L.push(/^kec/i.test(v('#fKec'))?v('#fKec'):'Kecamatan '+v('#fKec'));
+  if(v('#fKab'))L.push(v('#fKab'));
+  if(v('#fProv'))L.push(v('#fProv'));
+  if(v('#fAlt')!=='')L.push(`Altitude:${parseFloat(v('#fAlt')).toFixed(1)}m`);
+  if(v('#fSpd')!=='')L.push(`Speed:${parseFloat(v('#fSpd')).toFixed(1)}km/h`);
+  if(v('#fIdx')!=='')L.push(`Index number: ${parseInt(v('#fIdx'))+i}`);
+  return L;
+}
+async function stamp(file,lines,mini){
   const bmp=await loadBmp(file);
   let w=bmp.width,h=bmp.height;const sc=Math.min(1,4096/Math.max(w,h));w=Math.round(w*sc);h=Math.round(h*sc);
   const c=document.createElement('canvas');c.width=w;c.height=h;
   const x=c.getContext('2d');x.drawImage(bmp,0,0,w,h);bmp.close&&bmp.close();
-  const fs=Math.max(14,Math.round(Math.min(w,h*1.3)*0.032)),pad_=Math.round(fs*0.6);
-  x.font=`600 ${fs}px "Segoe UI",Arial,sans-serif`;
-  const tw=Math.max(x.measureText(l1).width,x.measureText(l2).width);
-  const bw=tw+pad_*2,bh=fs*2.4+pad_*1.4,bx=pad_,by=h-bh-pad_;
-  x.fillStyle='rgba(0,0,0,.55)';x.beginPath();
-  x.roundRect?x.roundRect(bx,by,bw,bh,fs*0.35):x.rect(bx,by,bw,bh);x.fill();
-  x.fillStyle='#fff';x.textBaseline='top';
-  x.fillText(l1,bx+pad_,by+pad_*0.7);
-  x.fillText(l2,bx+pad_,by+pad_*0.7+fs*1.25);
+  const side=mini?Math.round(Math.min(w,h)*0.3):0,m=Math.round(w*0.01);
+  if(mini){x.globalAlpha=.92;x.drawImage(mini,0,h-side,side,side);x.globalAlpha=1}
+  let fs=Math.round(w*0.03);const avail=w-side-m*3;
+  for(;fs>10;fs-=2){
+    x.font=`500 ${fs}px Arial,"Segoe UI",sans-serif`;
+    if(Math.max(...lines.map(l=>x.measureText(l).width))<=avail&&lines.length*fs*1.28<=h*0.7)break;
+  }
+  const lh=fs*1.28;
+  x.textAlign='right';x.textBaseline='alphabetic';x.fillStyle='#fff';
+  x.shadowColor='rgba(0,0,0,.85)';x.shadowBlur=fs*0.12;x.shadowOffsetX=x.shadowOffsetY=fs*0.04;
+  lines.forEach((t,i)=>x.fillText(t,w-m,h-m-fs*0.2-(lines.length-1-i)*lh));
   return new Promise(r=>c.toBlob(r,'image/jpeg',0.92));
 }
 $('#go').onclick=async()=>{
@@ -228,13 +298,13 @@ $('#go').onclick=async()=>{
   if(!loc)return msg('Pilih lokasi di peta dulu.');
   if(!$('#tgl').value||!$('#jam').value)return msg('Isi tanggal dan waktu.');
   const btn=$('#go');btn.disabled=true;
-  // hapus hasil proses sebelumnya
   results.forEach(r=>URL.revokeObjectURL(r.url));results=[];$('#res').innerHTML='';
-  const l1=stampText(),l2=`Lat ${loc.lat.toFixed(6)}, Long ${loc.lng.toFixed(6)}`;
   try{
+    btn.textContent='Menyiapkan peta mini...';
+    const mini=await buildMini(loc.lat,loc.lng);
     for(let i=0;i<files.length;i++){
       btn.textContent=`Memproses ${i+1} dari ${files.length}...`;
-      const blob=await stamp(files[i].file,l1,l2);
+      const blob=await stamp(files[i].file,stampLines(i),mini);
       const base=files[i].file.name.replace(/\.[^.]+$/,'');
       results.push({name:`${base}_timestamp.jpg`,blob,url:URL.createObjectURL(blob)});
     }
